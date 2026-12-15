@@ -13,17 +13,18 @@
 import type { Context } from '@deepseek-ai/cordis'
 // 仅类型导入：这些模块 augment 了 Cordis 的 `LocaleNamespaceMap`，并声明了
 // `slots` / `locale` 服务。哪条宿主线带它们就由哪条提供；运行时不 import。
+// DSH 0.2.2-rc.3 移除了 `@deepseek-ai/dsh-client-ui-settings-plugins`，类型入口
+// 统一改走 `@deepseek-ai/dsh-client-ui-slots/client`（0.3 推荐写法）。
 import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
-import type {} from '@deepseek-ai/dsh-client-ui-settings-plugins/client'
 import type {} from '@deepseek-ai/dsh-client-locale/client'
-import type {} from '@deepseek-ai/dsh-client-ui-slots'
+import type {} from '@deepseek-ai/dsh-client-ui-slots/client'
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client'
 import { MiaoshouCard } from './MiaoshouCard.tsx'
 import type { MiaoshouCardInjected } from './MiaoshouCard.tsx'
 import { NAMESPACE, en, zh, translator } from './locales.ts'
 import type { MiaoshouCardKey } from './locales.ts'
 
-declare module '@deepseek-ai/dsh-client-ui-slots' {
+declare module '@deepseek-ai/dsh-client-ui-slots/client' {
   interface LocaleNamespaceMap {
     /** 妙手插件卡片文案。 */
     'settings.miaoshou': MiaoshouCardKey

@@ -237,16 +237,18 @@ async function createChat(
 /** 妙手的两个思考参数，原样透传给 `/api/chat/agent-stream` 的 `modelParams`。 */
 export interface MiaoshouReasoning {
   /** `thinking` 参数的字符串形式（妙手侧是 BOOLEAN 但取值是 `'true'`/`'false'`）。 */
-  thinking: 'true' | 'false'
+  thinking?: 'true' | 'false'
   /** `effort` 参数（`low` / `high` / `max` …）；缺省表示不发送该字段。 */
   effort?: string
 }
 
 /** 把思考参数打包成 agent-stream body 顶层的 `modelParams`。 */
-function modelParamsOf(reasoning: MiaoshouReasoning | undefined): Record<string, unknown> {
+export function modelParamsOf(reasoning: MiaoshouReasoning | undefined): Record<string, unknown> {
   if (reasoning === undefined) return {}
-  const declarativeParams: Record<string, string> = { thinking: reasoning.thinking }
+  const declarativeParams: Record<string, string> = {}
+  if (reasoning.thinking !== undefined) declarativeParams.thinking = reasoning.thinking
   if (reasoning.effort !== undefined && reasoning.effort !== '') declarativeParams.effort = reasoning.effort
+  if (Object.keys(declarativeParams).length === 0) return {}
   return { modelParams: { declarativeParams, routingMode: 'CUSTOM' } }
 }
 

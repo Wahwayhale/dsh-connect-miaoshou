@@ -254,7 +254,8 @@ export function catalogEntriesOf(models: readonly MiaoshouModelInfo[] = MIAOSHOU
     name: model.name,
     vendor: model.vendor,
     vendorLabel: model.vendorLabel,
-    supportsImage: model.supportsImage,
+    // 此处公布 DSH 接入实际支持的输入类型，和选择器一致。
+    supportsImage: false,
     reasoning: model.reasoning,
     supportsEffort: model.supportsEffort,
     thinkingOptions: model.thinkingOptions,
@@ -305,7 +306,7 @@ export function registerMiaoshouQuotaRoute(
 export function registerMiaoshouCatalogRoute(
   ctx: { webServer: WebServerLike },
   deps: {
-    modelsProvider?: () => readonly MiaoshouModelInfo[]
+    modelsProvider?: (force: boolean) => readonly MiaoshouModelInfo[] | Promise<readonly MiaoshouModelInfo[]>
     /** 当前目录来自网关还是静态兜底（不传则按静态表标注）。 */
     sourceProvider?: () => 'gateway' | 'builtin'
     /** 目录变化后让适配器重建快照。 */
@@ -322,10 +323,9 @@ export function registerMiaoshouCatalogRoute(
       }
       if (!guard(req, res, { write: req.method === 'POST' })) return
       try {
-        if (req.method === 'POST') invalidateGatewayCaches()
         const models = deps.modelsProvider === undefined
           ? MIAOSHOU_MODELS
-          : deps.modelsProvider()
+          : await deps.modelsProvider(req.method === 'POST')
         deps.onCatalogChange?.(models)
         const payload: MiaoshouCatalogView = {
           ok: true,
@@ -362,10 +362,7 @@ async function readJsonBody(req: IncomingMessage): Promise<unknown> {
 /**
  * 注册设置读写路由。
  *
- * 为什么存在：卡片里的 `settingsScope.set()` 与宿主侧的 `settings.mutate` 都
- * 存不下本插件 —— 这条 host line 上 fiber 到不了 ACTIVE，宿主报
- * `No configurable plugin entry "..."` 并丢弃写入。这条路由改而写一个插件
- * 自己拥有的 JSON 文件，那也是卡片唯一能读回来的副本。
+ * 保留设置卡原有的本地存储格式，返回合并宿主配置后的生效值。
  *
  * 安全姿态与只读路由一致：只允许 loopback Origin、只允许 GET/POST、封闭的
  * 字段白名单、响应里不含凭据。

@@ -172,15 +172,47 @@ export interface MiaoshouCatalogView {
  * 那种情况下调用方用整个目录做草稿，免得首次打开看到空列表以为坏了。
  */
 export function enabledModelIdsOf(configured: unknown): string[] | undefined {
-  const value = (configured as { enabledModelIds?: unknown } | undefined)?.enabledModelIds
+  const raw = (configured as { enabledModelIds?: unknown } | undefined)?.enabledModelIds
+  // DSH 0.3 的 configForms 快照里 volatile 字段是引用对象，读值前先解包。
+  const value = raw !== null && typeof raw === 'object' && typeof (raw as { get?: unknown }).get === 'function'
+    ? (raw as { get(): unknown }).get()
+    : raw
   if (!Array.isArray(value)) return undefined
   return value.filter((entry): entry is string => typeof entry === 'string')
 }
 
 /** 读出 base url 覆盖。 */
 export function baseUrlOf(configured: unknown): string {
-  const value = (configured as { baseUrl?: unknown } | undefined)?.baseUrl
+  const raw = (configured as { baseUrl?: unknown } | undefined)?.baseUrl
+  const value = raw !== null && typeof raw === 'object' && typeof (raw as { get?: unknown }).get === 'function'
+    ? (raw as { get(): unknown }).get()
+    : raw
   return typeof value === 'string' ? value : ''
+}
+
+/** 持久化的空列表代表全部启用。只统计目录里仍存在的条目。 */
+export function selectedModelIds(configured: unknown, models: readonly Pick<MiaoshouModelEntry, 'id'>[]): Set<string> {
+  const ids = new Set(enabledModelIdsOf(configured))
+  return new Set(models.map(model => model.id).filter(id => ids.size === 0 || ids.has(id)))
+}
+
+/** “全选”作为单独意图保存，目录刷新后也包括新出现的选项。 */
+export type ModelDraft = 'all' | Set<string>
+
+export function resolveDraft(draft: ModelDraft | undefined, configured: unknown, models: readonly Pick<MiaoshouModelEntry, 'id'>[]) {
+  const baseline = selectedModelIds(configured, models)
+  const selected = draft === 'all' ? new Set(models.map(model => model.id)) : draft ?? baseline
+  const dirty = draft === 'all'
+    ? (enabledModelIdsOf(configured)?.length ?? 0) > 0
+    : models.some(model => selected.has(model.id) !== baseline.has(model.id))
+  return { selected, dirty }
+}
+
+/** 空草稿只用来重新勾选，不能将它保存成“全部启用”。 */
+export function selectionToSave(ids: ReadonlySet<string>, models: readonly Pick<MiaoshouModelEntry, 'id'>[]): string[] | undefined {
+  const selected = models.map(model => model.id).filter(id => ids.has(id))
+  if (selected.length === 0) return undefined
+  return selected.length === models.length ? [] : selected
 }
 
 /** 把 token 数格式化成 200K / 1M。 */

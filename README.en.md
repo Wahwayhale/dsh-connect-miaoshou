@@ -1,28 +1,33 @@
 # dsh-connect-miaoshou
 
 Wire the **Miaoshou (Meituan CatPaw / catpaw-moon)** desktop client already signed in on this
-machine into **DeepSeek Harness**.
+machine into **DeepSeek Harness**. Version 0.2.0 targets DSH `>=0.3.0-rc.1 <0.4.0-0`.
 
 It reuses Miaoshou's own passport session (by default it reads `~/.meituan-catpaw/auth.json`,
 or you can sign in once by QR code from the settings card and not depend on the client at all),
 walks the `nocode.cn` chat → agent-stream → SSE chain, and translates the remote headless agent's
-output into an OpenAI-compatible streaming response. A read-only card reports credits, plan and
-the model roster.
+output into an OpenAI-compatible streaming response. Open Settings → Miaoshou to check credits, review your plan and select models.
 
 ![The 妙手 card in the settings page: credits, account status, the 12-model roster](https://raw.githubusercontent.com/Wahwayhale/dsh-connect-miaoshou/main/docs/assets/dsh-connect-miaoshou-card.png)
 
 ## What it provides
 
-- **Model provider `miaoshou`** — **12 models, aligned one-to-one with the Miaoshou app's model
-  picker** (Auto / LongCat-2.5 / LongCat-2.0 / GLM-5.3-FlashX / GLM-5.3-Flash / GLM-5.3 /
+- **Model provider `miaoshou`** syncs with the Miaoshou app's model picker. The offline catalog includes 12 models
+  (Auto / LongCat-2.5 / LongCat-2.0 / GLM-5.3-FlashX / GLM-5.3-Flash / GLM-5.3 /
   DeepSeek-V4.1-Flash / DeepSeek-V4-Pro / MiniMax-M3.1-Flash / MiniMax-M3 / Kimi-K3.1-Pro /
   Kimi-K3). Display names match the app; call names follow each vendor's casing rules.
-  All 12 were verified live.
+  Availability depends on your account and the service.
 - **Settings card "妙手"** — available credits, plan expiry and next grant countdown, account
   status, per-model checkboxes (which decide what shows up in the harness model picker), upstream
   URL override, and diagnostics (catalog size and source, credential state).
 - **Credits panel** — read-only, showing what is **left** rather than what is used, with each
   model's credit-cost multiplier.
+
+### Selecting models
+
+Open Settings → Miaoshou → Models. Use Refresh to request the latest catalog and Save to update the DSH picker. Select none clears the draft for editing. Select at least one model to save, or use Discard changes to restore the saved selection.
+
+Select all and save to include new models automatically. Previous fixed lists remain unchanged until you choose this option. Chat requires a network connection even when you can view the built-in catalog offline.
 
 ## Known limits
 
@@ -97,7 +102,8 @@ turn), so unsupported levels are simply not exposed. `Auto` takes no parameters 
 ```bash
 npm run build      # tsdown: lib/index.js (ESM) + lib/client.js (CJS)
 npm run typecheck  # tsc, both tsconfigs
-npm run check      # typecheck + build
+npm test           # offline regression tests
+npm run check      # typecheck + tests + build
 ```
 
 `lib/client.js` **must be CJS**: the host does not add `type="module"` to a plugin's client entry;

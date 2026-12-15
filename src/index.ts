@@ -11,7 +11,7 @@
  * `/api/chat/agent-stream` → `/api/agent/stream/connect`（SSE）。妙手没有 OpenAI
  * 兼容端点，所以 shim 把这三步翻译成 `POST /v1/chat/completions`。
  *
- * 模型目录来自网关 `/api/gateway/v1/model/providers`，静态表只是兜底。
+ * 模型目录来自妙手 App 的模型选择器，离线时使用内置表。
  *
  * @module dsh-connect-miaoshou
  */
@@ -40,7 +40,7 @@ import {
 } from './miaoshou-passport.ts'
 import { invalidateGatewayCaches } from './miaoshou-gateway.ts'
 import { MIAOSHOU_DEFAULT_BASE_URL } from './miaoshou-upstream.ts'
-import { liveModels, refreshModels, invalidateDiscovery, discoverySource } from './miaoshou-discovery.ts'
+import { liveModels, readCatalog, refreshModels, invalidateDiscovery, discoverySource, onCatalogChange } from './miaoshou-discovery.ts'
 import {
   MIAOSHOU_CONTEXT_WINDOW,
   MIAOSHOU_MAX_TOKENS,
@@ -49,9 +49,9 @@ import {
   MIAOSHOU_PROVIDER_DISPLAY_NAME,
   enabledModelsOf,
 } from './miaoshou-catalog.ts'
-import { ENABLED_MODEL_IDS_FIELD, effectiveIds, toolEmulationOf, baseUrlOf } from './miaoshou-config.ts'
-import { readStoredSettings, withStoredSettings, writeStoredSetting } from './miaoshou-store.ts'
-import type { MiaoshouSettings } from './miaoshou-config.ts'
+import { Config, effectiveIds, baseUrlOf } from './miaoshou-config.ts'
+import { withStoredSettings, writeStoredSetting } from './miaoshou-store.ts'
+import type { MiaoshouLoaderConfig, MiaoshouSettings } from './miaoshou-config.ts'
 
 export const PLUGIN_ID = 'dsh-connect-miaoshou'
 export const PLUGIN_NAME = 'DSH Connect Miaoshou'
@@ -150,7 +150,7 @@ export interface MiaoshouPluginContext {
     ): () => void
   }
   inject(names: string[], apply: (ctx: never) => void): void
-  on(name: string, listener: (config?: MiaoshouSettings) => void): unknown
+  on(name: 'loader/volatile-update', listener: (paths: readonly (readonly string[])[]) => void): unknown
   /**
    * 广播宿主事件。用来通知选择器重读模型目录（`llm/models-updated`）：
    * 只在适配器内部换快照的话，UI 手里那份列表是启动时抓的，不会自己更新。
@@ -190,7 +190,7 @@ export function settingsNamespaceOf(ctx: unknown): string {
  */
 export function apply(
   ctx: MiaoshouPluginContext,
-  config: MiaoshouSettings = { enabledModelIds: [], toolEmulation: false, baseUrl: '' },
+  config: MiaoshouLoaderConfig = { enabledModelIds: [], toolEmulation: false, baseUrl: '' },
 ): void {
   let shim: ReturnType<typeof createMiaoshouShim> | undefined
   let adapterRelease: (() => void) | undefined
@@ -199,23 +199,18 @@ export function apply(
 
   const settingsNs = settingsNamespaceOf(ctx)
 
-  /**
-   * 生效中的配置，每次写入后替换。
-   *
-   * 初始值来自插件**自己的文件**，它优先于 Loader config：这条宿主线上 fiber
-   * 到不了 ACTIVE，Loader 既不能暴露也不能接受本插件的设置写入
-   * （`No configurable plugin entry "dsh-connect-miaoshou"`）。文件是唯一能落盘
-   * 的地方，所以它优先 —— 信 Loader 的值会让任何保存过的开关又悄悄回退。
-   */
-  let current: MiaoshouSettings = withStoredSettings(config)
+  // 保留设置卡已保存的逐字段覆盖，其余字段使用 Loader 当前值。
+  const readSettings = (): MiaoshouSettings => withStoredSettings(config)
+  let current: MiaoshouSettings = readSettings()
 
   try {
     shim = createMiaoshouShim({
       // 每次请求现读，改设置不用重启宿主。
       baseUrl: () => baseUrlOf(current) ?? MIAOSHOU_DEFAULT_BASE_URL,
+      modelsProvider: liveModels,
       isAgent: () => false,
     })
-    const { adapter, invalidate, setEnabledModelIds, setCatalog } = createMiaoshouAdapter({
+    const { adapter, invalidate, setEnabledModelIds } = createMiaoshouAdapter({
       shim,
       // 用 current 而不是 config：文件里存过的勾选优先于 Loader 的默认值，
       // 否则宿主重启后用户上次保存的模型筛选会悄悄失效。
@@ -243,12 +238,6 @@ export function apply(
       void shim?.close()
       shim = undefined
     })
-
-    // shim 端口是临时分配的、按模型读取实时解析，所以启动后第一份快照就指向活端口。
-    invalidate()
-    // 端口是异步绑定的：绑定完成后再重建一次快照，保证任何早于端口就绪的读取
-    // （宿主启动时的模型枚举）不会留下空目录。
-    void shim.baseUrl().then(() => { invalidate() }).catch(() => {})
 
     // 模型发现把目录发布出去，按用户勾选的条目过滤。
     try {
@@ -384,28 +373,38 @@ export function apply(
     const announceModels = (): void => {
       try {
         ctx.emit?.('llm/models-updated', MIAOSHOU_PROVIDER)
-        // 选择器同时监听这个事件（provider 的展示元数据也变了：名字里带倍率）。
-        ctx.emit?.('llm/adapters-updated', MIAOSHOU_PROVIDER)
         presentationDiag.announced = (presentationDiag.announced ?? 0) + 1
       } catch { /* 该线路不广播事件 */ }
     }
 
-    // 用户保存了不同勾选后重新过滤选择器。
-    const onSettingsChanged = (next?: MiaoshouSettings): void => {
-      if (next !== undefined) current = next
+    // 启动期间选择器可能先拿到空列表。端口就绪、后台发现完成时均需通知它重读。
+    const refreshPicker = (): void => {
+      if (!shim) return
+      invalidate()
+      announceModels()
+    }
+    ctx.effect(() => onCatalogChange(refreshPicker))
+    void shim.baseUrl().then(refreshPicker, error => {
+      if (shim) ctx.logger.error('dsh-connect-miaoshou: local endpoint failed to start', error)
+    })
+
+    // Loader 发来的是路径数组。两个入口均从同一个配置源回读，避免路径被误当成设置。
+    const onSettingsChanged = (): void => {
+      const previous = current
+      current = readSettings()
+      if (current.baseUrl !== previous.baseUrl) {
+        invalidateCredentialCache()
+        invalidateGatewayCaches()
+      }
       const ids = effectiveIds(current)
       setEnabledModelIds(ids)
-      invalidate()
       // 诊断：保存后宿主侧到底提供几条模型。选择器若仍显示全部，就能一眼区分
       // 「宿主还在给 12 条」与「宿主只给 2 条、只是 UI 没重拉」。
       presentationDiag.enabledIds = ids === undefined ? '(all)' : ids.join(',')
       presentationDiag.modelsOffered = enabledModelsOf(ids, liveModels()).length
       announceModels()
     }
-    try {
-      ;(ctx as unknown as { on(name: string, listener: () => void): unknown })
-        .on('loader/volatile-update', onSettingsChanged)
-    } catch { /* 这条宿主线上没有该事件 */ }
+    ctx.on('loader/volatile-update', onSettingsChanged)
 
     // 只读路由。`webServer` 可能晚于本行挂载（桌面端甚至可能永不挂载），所以
     // 响应式等待，而不是只采样一次 ctx.get()。
@@ -421,41 +420,18 @@ export function apply(
           },
         })
         const disposeCatalog = registerMiaoshouCatalogRoute(webCtx, {
-          modelsProvider: liveModels,
+          modelsProvider: readCatalog,
           sourceProvider: discoverySource,
-          onCatalogChange: (models) => {
-            setCatalog(models)
-            invalidate()
-            announceModels()
-          },
         })
         const disposeSave = registerMiaoshouSaveRoute(
           {
             webServer: (webCtx as unknown as { webServer: WebServerLike }).webServer,
           },
           {
-            // 写入落到插件**自己的**文件。宿主设置路径对本插件不可用
-            // （fiber 卡在 LOADING ⇒ 没有 `runtime.Config` ⇒
-            // `No configurable plugin entry`），文件是唯一能落盘的地方。
             write: (field: string, value: unknown) => { writeStoredSetting(field, value) },
-            read: () => readStoredSettings(),
+            read: () => current,
             diagnostics: () => ({ ...presentationDiag, pluginName: name, catalogSource: discoverySource() }),
-            // 让活配置跟上通过这条路由做的写入：宿主的变更事件不保证每条线都发，
-            // 只落盘的话要重启才生效。
-            onApplied: (field: string, value: unknown) => {
-              const next: MiaoshouSettings = { ...current }
-              if (field === ENABLED_MODEL_IDS_FIELD && Array.isArray(value)) {
-                next.enabledModelIds = value.filter((id): id is string => typeof id === 'string')
-              } else if (field === 'toolEmulation' && typeof value === 'boolean') {
-                next.toolEmulation = value
-              } else if (field === 'baseUrl' && typeof value === 'string') {
-                next.baseUrl = value
-                // 换地址可能换账号：两个缓存都清，否则卡片还会显示旧账号的数字。
-                invalidateCredentialCache()
-                invalidateGatewayCaches()
-              }
-              onSettingsChanged(next)
-            },
+            onApplied: onSettingsChanged,
           },
         )
         const disposeLogin = registerMiaoshouLoginRoute(
@@ -515,4 +491,5 @@ export async function warmCatalog(): Promise<number> {
   return (await refreshModels()).length
 }
 
-export default { name, inject, apply }
+// Cordis 会先解包 default export 再找配置 schema；DSH 0.3 起从这里读取 Config。
+export default { name, inject, Config, apply }

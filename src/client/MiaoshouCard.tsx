@@ -9,7 +9,7 @@
  *
  * @module dsh-connect-miaoshou/client-card
  */
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { ReactElement } from 'react'
 
 import {
@@ -23,6 +23,9 @@ import {
   baseUrlOf,
   classifyQuotaView,
   enabledModelIdsOf,
+  resolveDraft,
+  selectionToSave,
+  type ModelDraft,
   formatContext,
   formatCountdown,
   type MiaoshouAccountState,
@@ -50,24 +53,12 @@ export interface MiaoshouCardInjected {
   }
 }
 
-/** 卡片 props。`view` 是宿主 slot 传进来的路由键，这里不用。 */
+/** 插件管理页还会请求紧凑的单行摘要。 */
 export type MiaoshouCardProps = Partial<MiaoshouCardInjected> & { view?: string }
 
 type T = Translate
 
 const fallbackT: T = key => key
-
-/** 把样式插进文档一次。 */
-function useCardStyles(): void {
-  useEffect(() => {
-    if (typeof document === 'undefined') return
-    if (document.getElementById('msq-card-styles') !== null) return
-    const element = document.createElement('style')
-    element.id = 'msq-card-styles'
-    element.textContent = MIAOSHOU_CARD_CSS
-    document.head.appendChild(element)
-  }, [])
-}
 
 const WRITE_HEADERS: Record<string, string> = { [MIAOSHOU_WRITE_HEADER]: '1' }
 
@@ -104,13 +95,12 @@ async function refreshQuota(signal?: AbortSignal): Promise<MiaoshouQuotaView | u
 }
 
 /** 读模型目录。 */
-async function fetchCatalog(signal?: AbortSignal): Promise<MiaoshouCatalogView | undefined> {
+async function fetchCatalog(force: boolean): Promise<MiaoshouCatalogView | undefined> {
   try {
     const response = await fetch(MIAOSHOU_CATALOG_PATH, {
-      method: 'GET',
+      method: force ? 'POST' : 'GET',
       credentials: 'same-origin',
-      headers: { accept: 'application/json' },
-      ...(signal === undefined ? {} : { signal }),
+      headers: { accept: 'application/json', ...(force ? WRITE_HEADERS : {}) },
     })
     if (!response.ok) return undefined
     return await response.json() as MiaoshouCatalogView
@@ -164,25 +154,21 @@ function tierLabel(plan: MiaoshouQuotaView['plan'], t: T): string {
 
 /** 妙手连接卡。 */
 export function MiaoshouCard(props: MiaoshouCardProps): ReactElement {
-  useCardStyles()
+  if (props.view === 'summary') return <span>{(props.t ?? fallbackT)('card.title')}</span>
+  return <MiaoshouSettings {...props} />
+}
+
+function MiaoshouSettings(props: MiaoshouCardProps): ReactElement {
   const t = props.t ?? fallbackT
   const scope = props.settingsScope
 
   // ---- settings scope ---------------------------------------------------
-  const scopedValue = useMemo(() => {
-    if (scope === undefined) return undefined
-    try {
-      return scope.getSnapshot().value
-    } catch {
-      return undefined
-    }
-  }, [scope])
-
   const [stored, setStored] = useState<unknown>(undefined)
   const [storeError, setStoreError] = useState<string | null>(null)
-  const [settingsRevision, setSettingsRevision] = useState(0)
+  const settingsRequest = useRef(0)
 
   const loadSettings = useCallback(async (): Promise<void> => {
+    const request = ++settingsRequest.current
     try {
       const response = await fetch(MIAOSHOU_SAVE_PATH, {
         method: 'GET',
@@ -191,10 +177,12 @@ export function MiaoshouCard(props: MiaoshouCardProps): ReactElement {
       })
       if (!response.ok) throw new Error(`HTTP ${String(response.status)}`)
       const body = await response.json() as { ok?: boolean; value?: unknown }
+      if (settingsRequest.current !== request) return
+      if (!body.ok || !body.value) throw new Error('Invalid settings response')
       setStored(body.value)
       setStoreError(null)
     } catch (error: unknown) {
-      setStoreError((error as Error)?.message ?? 'unknown error')
+      if (settingsRequest.current === request) setStoreError((error as Error)?.message ?? 'unknown error')
     }
   }, [])
 
@@ -203,15 +191,14 @@ export function MiaoshouCard(props: MiaoshouCardProps): ReactElement {
   useEffect(() => {
     if (scope === undefined) return undefined
     try {
-      return scope.subscribe(() => { setSettingsRevision(previous => previous + 1) })
+      return scope.subscribe(() => { void loadSettings() })
     } catch {
       return undefined
     }
-  }, [scope])
+  }, [scope, loadSettings])
 
-  const configured = stored ?? scopedValue
-  // 读到了磁盘（或读失败但宿主路由在）才允许写；否则卡片只读。
-  const canWrite = stored !== undefined || storeError === null
+  const configured = stored
+  const canWrite = stored !== undefined && storeError === null
 
   // ---- clock -----------------------------------------------------------
   const [now, setNow] = useState(() => Date.now())
@@ -255,16 +242,22 @@ export function MiaoshouCard(props: MiaoshouCardProps): ReactElement {
 
   // ---- catalog ---------------------------------------------------------
   const [catalog, setCatalog] = useState<MiaoshouCatalogView | undefined>(undefined)
-  const [catalogBusy, setCatalogBusy] = useState(false)
+  const [catalogBusy, setCatalogBusy] = useState(true)
+  const [catalogError, setCatalogError] = useState(false)
+  const [saved, setSaved] = useState(false)
+  const catalogRequest = useRef(0)
 
-  const loadCatalog = useCallback(async (): Promise<void> => {
+  const loadCatalog = useCallback(async (force = false): Promise<void> => {
+    const request = ++catalogRequest.current
+    setSaved(false)
+    setCatalogError(false)
     setCatalogBusy(true)
-    try {
-      const view = await fetchCatalog()
-      if (view !== undefined) setCatalog(view)
-    } finally {
-      setCatalogBusy(false)
-    }
+    const view = await fetchCatalog(force)
+    if (request !== catalogRequest.current) return
+    const valid = view?.ok === true && Array.isArray(view.models)
+    if (valid) setCatalog(view)
+    setCatalogError(!valid)
+    setCatalogBusy(false)
   }, [])
 
   useEffect(() => { void loadCatalog() }, [loadCatalog])
@@ -272,57 +265,42 @@ export function MiaoshouCard(props: MiaoshouCardProps): ReactElement {
   const models: MiaoshouModelEntry[] = catalog?.models ?? []
 
   // ---- draft -----------------------------------------------------------
-  const savedIds = useMemo(() => enabledModelIdsOf(configured), [configured])
-  const [draft, setDraft] = useState<Set<string> | undefined>(undefined)
-  const [saved, setSaved] = useState(false)
+  const [draft, setDraft] = useState<ModelDraft | undefined>(undefined)
+  const [saving, setSaving] = useState(false)
   const [saveError, setSaveError] = useState<string | null>(null)
 
-  /**
-   * 草稿只在「底稿变了」时重建，不在每次点选后重建。
-   *
-   * 之前这里把 `saved` 放进了依赖并在 `saved === false` 时不 return，结果
-   * `toggle()` 里 `setSaved(false)` 触发的重跑立刻把草稿覆盖回磁盘值 ——
-   * 表现就是勾选闪一下就没了。改用内容指纹比对：底稿没变就绝不碰草稿。
-   */
-  const baseIds = savedIds ?? models.map(model => model.id)
-  const baseKey = baseIds.join('\n')
-  const [draftKey, setDraftKey] = useState<string | undefined>(undefined)
-
+  const { selected, dirty } = useMemo(() => resolveDraft(draft, configured, models), [draft, configured, models])
   useEffect(() => {
-    if (draftKey === baseKey) return
-    setDraft(new Set(baseIds))
-    setDraftKey(baseKey)
-  }, [baseKey, baseIds, draftKey])
-
-  const dirty = useMemo(() => {
-    if (draft === undefined) return false
-    const base = new Set(savedIds ?? models.map(model => model.id))
-    if (base.size !== draft.size) return true
-    for (const id of base) if (!draft.has(id)) return true
-    return false
-  }, [draft, savedIds, models])
+    if (canWrite && catalog && !dirty && draft !== undefined) setDraft(undefined)
+  }, [canWrite, catalog, dirty, draft])
+  const enabledCount = models.filter(model => selected.has(model.id)).length
+  const editable = canWrite && !saving && models.length > 0 && !catalogBusy
 
   const toggle = useCallback((id: string): void => {
     setDraft(previous => {
-      const next = new Set(previous ?? [])
+      const next = new Set(resolveDraft(previous, configured, models).selected)
       if (next.has(id)) next.delete(id)
       else next.add(id)
-      return next
+      return resolveDraft(next, configured, models).dirty ? next : undefined
     })
     setSaved(false)
-  }, [])
+    setSaveError(null)
+  }, [configured, models])
 
   const selectAll = useCallback((): void => {
-    setDraft(new Set(models.map(model => model.id)))
+    setDraft(resolveDraft('all', configured, models).dirty ? 'all' : undefined)
     setSaved(false)
-  }, [models])
+    setSaveError(null)
+  }, [configured, models])
 
   const selectNone = useCallback((): void => {
     setDraft(new Set())
     setSaved(false)
+    setSaveError(null)
   }, [])
 
   const persistField = useCallback(async (field: string, value: unknown): Promise<unknown> => {
+    const request = ++settingsRequest.current
     const response = await fetch(MIAOSHOU_SAVE_PATH, {
       method: 'POST',
       credentials: 'same-origin',
@@ -331,29 +309,31 @@ export function MiaoshouCard(props: MiaoshouCardProps): ReactElement {
     })
     const body = await response.json() as { ok?: boolean; value?: unknown; error?: string }
     if (response.ok !== true || body.ok === false) throw new Error(body.error ?? `HTTP ${String(response.status)}`)
-    setStored(body.value)
+    if (request === settingsRequest.current) setStored(body.value)
     return body.value
   }, [])
 
   const onSave = useCallback(async (): Promise<void> => {
     if (draft === undefined) return
+    const ids = selectionToSave(selected, models)
+    if (!ids) return
     setSaveError(null)
-    setBusy(true)
+    setSaving(true)
     try {
-      const ids = [...draft]
       const committed = enabledModelIdsOf(await persistField(MIAOSHOU_ENABLED_MODELS_FIELD, ids))
       // 返回的 value 就是回读，不用再去轮询一个看不到本插件存储的快照。
       if (committed === undefined || committed.length !== ids.length || !ids.every(id => committed.includes(id))) {
-        setSaveError(t('models.saveFailed', { reason: '已写入磁盘，但回读的值与提交的不一致' }))
+        setSaveError(t('models.saveFailed', { reason: t('models.mismatch') }))
         return
       }
+      setDraft(undefined)
       setSaved(true)
     } catch (error: unknown) {
       setSaveError(t('models.saveFailed', { reason: (error as Error)?.message ?? 'unknown error' }))
     } finally {
-      setBusy(false)
+      setSaving(false)
     }
-  }, [draft, persistField, t])
+  }, [draft, selected, models, persistField, t])
 
   // ---- base url --------------------------------------------------------
   const [baseUrlError, setBaseUrlError] = useState<string | null>(null)
@@ -444,11 +424,11 @@ export function MiaoshouCard(props: MiaoshouCardProps): ReactElement {
   const stateTone = state === 'ok' ? '' : state === 'exhausted' || state === 'network' ? ' msq-bad' : ' msq-warn'
 
   const credits = quota?.credits ?? t('quota.unknown')
-  const enabledCount = draft?.size ?? 0
   const plan = quota?.plan ?? null
 
   return (
     <div className="msq-card">
+      <style>{MIAOSHOU_CARD_CSS}</style>
       <div className="msq-head">
         <span className="msq-title">{t('card.title')}</span>
       </div>
@@ -571,10 +551,13 @@ export function MiaoshouCard(props: MiaoshouCardProps): ReactElement {
       <div className="msq-section">
         <div className="msq-section-title">
           <span>{t('models.title')}</span>
-          <span className="msq-count">{t('models.enabledCount', { count: enabledCount })}</span>
+          {canWrite && catalog && <span className="msq-count">{t('models.enabledCount', { count: enabledCount, total: models.length })}</span>}
         </div>
         <div className="msq-note">{t('models.note')}</div>
-        {catalog === undefined && <div className="msq-note">{t('models.loadFailed')}</div>}
+        {((catalogBusy && !catalog) || (!stored && !storeError)) && <div role="status" className="msq-note">{t('models.loading')}</div>}
+        {catalogError && <div role="alert" className="msq-error">{t('models.loadFailed')}</div>}
+        {!catalogError && !catalogBusy && catalog?.source === 'builtin' && <div role="status" className="msq-note">{t('models.offline')}</div>}
+        {storeError !== null && <div role="alert" className="msq-error">{t('models.settingsFailed')}</div>}
         {catalog?.ok === true && models.length === 0 && <div className="msq-note">{t('models.empty')}</div>}
 
         <div className="msq-models">
@@ -582,8 +565,8 @@ export function MiaoshouCard(props: MiaoshouCardProps): ReactElement {
             <label key={model.id} className="msq-model">
               <input
                 type="checkbox"
-                checked={draft?.has(model.id) ?? false}
-                disabled={!canWrite || draft === undefined}
+                checked={stored !== undefined && selected.has(model.id)}
+                disabled={!editable}
                 onChange={() => { toggle(model.id) }}
               />
               <span className="msq-model-main">
@@ -613,22 +596,24 @@ export function MiaoshouCard(props: MiaoshouCardProps): ReactElement {
         </div>
 
         <div className="msq-actions">
-          <button type="button" className="msq-btn" onClick={() => void loadCatalog()} disabled={catalogBusy}>
+          <button type="button" className="msq-btn" onClick={() => { void loadCatalog(true); void loadSettings() }} disabled={catalogBusy || saving}>
             {catalogBusy ? t('models.refreshing') : t('models.refresh')}
           </button>
-          <button type="button" className="msq-btn" onClick={selectAll} disabled={!canWrite}>{t('models.selectAll')}</button>
-          <button type="button" className="msq-btn" onClick={selectNone} disabled={!canWrite}>{t('models.selectNone')}</button>
+          <button type="button" className="msq-btn" onClick={selectAll} disabled={!editable}>{t('models.selectAll')}</button>
+          <button type="button" className="msq-btn" onClick={selectNone} disabled={!editable}>{t('models.selectNone')}</button>
           <button
             type="button"
             className={`msq-btn msq-primary${dirty ? ' msq-dirty' : ''}`}
             onClick={() => void onSave()}
-            disabled={!canWrite || !dirty || busy}
+            disabled={!editable || !dirty || enabledCount === 0}
           >
-            {busy ? t('models.saving') : t('models.save')}
+            {saving ? t('models.saving') : t('models.save')}
           </button>
-          {dirty && <span className="msq-dirty-flag">{t('models.dirty')}</span>}
-          {!dirty && saved && <span className="msq-saved">{t('models.saved')}</span>}
-          {saveError !== null && <span className="msq-error">{saveError}</span>}
+          {dirty && <button type="button" className="msq-btn" disabled={saving} onClick={() => { setDraft(undefined); setSaveError(null) }}>{t('models.discard')}</button>}
+          {editable && enabledCount === 0 && <span role="status" className="msq-dirty-flag">{t('models.chooseOne')}</span>}
+          {dirty && enabledCount > 0 && !saving && <span className="msq-dirty-flag">{t('models.dirty')}</span>}
+          {!dirty && saved && <span role="status" className="msq-saved">{t('models.saved')}</span>}
+          {saveError !== null && <span role="alert" className="msq-error">{saveError}</span>}
         </div>
       </div>
 
@@ -639,7 +624,7 @@ export function MiaoshouCard(props: MiaoshouCardProps): ReactElement {
           <div className="msq-row-head">
             <span className="msq-label">{t('diag.catalog')}</span>
             <span className="msq-figure-sub">
-              {quota?.catalogSize ?? catalog?.models.length ?? 0} · {quota?.catalogSource === 'gateway' ? t('models.sourceGateway') : t('models.sourceBuiltin')}
+              {catalog === undefined ? '—' : `${models.length} · ${catalog.source === 'gateway' ? t('models.sourceGateway') : t('models.sourceBuiltin')}`}
             </span>
           </div>
         </div>
@@ -649,20 +634,18 @@ export function MiaoshouCard(props: MiaoshouCardProps): ReactElement {
             <span className="msq-figure-sub">{baseUrl === '' ? t('diag.baseUrlDefault') : baseUrl}</span>
           </div>
           <input
+            key={baseUrl}
+            aria-label={t('diag.baseUrl')}
             className="msq-input"
             type="text"
             defaultValue={baseUrl}
             placeholder="https://nocode.cn"
-            disabled={!canWrite}
+            disabled={!canWrite || saving}
             onBlur={event => void onBaseUrlBlur(event.currentTarget.value.trim())}
           />
           {baseUrlError !== null && <span className="msq-error">{baseUrlError}</span>}
         </div>
-        <div className="msq-note">{t('models.source', { source: quota?.catalogSource === 'gateway' ? t('models.sourceGateway') : t('models.sourceBuiltin') })}</div>
       </div>
-
-      {/* now 参与渲染，倒计时才会每秒走；不给它单独一节。 */}
-      <span className="msq-meta" hidden>{`rev=${settingsRevision} now=${now}`}</span>
     </div>
   )
 }

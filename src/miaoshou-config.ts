@@ -37,9 +37,37 @@ export interface MiaoshouSettings {
   baseUrl: string
 }
 
+/**
+ * DSH 0.3 的 Loader 传入的配置：volatile 字段是带 `.get()` 的引用对象。
+ * 用结构化类型声明，不依赖 schemastery 的内部泛型。
+ */
+export interface MiaoshouLoaderConfig {
+  enabledModelIds?: unknown
+  toolEmulation?: unknown
+  baseUrl?: unknown
+}
+
+/**
+ * 解包 schemastery 的 volatile 引用。
+ *
+ * DSH 0.3 起 Loader 传给 `apply` 的 volatile 字段是带 `.get()` 的引用对象，
+ * 不是裸值；`loader/volatile-update` 也只发变更路径。统一在这里解包，读到的
+ * 永远是普通值。
+ */
+function unwrapVolatile(value: unknown): unknown {
+  if (
+    value !== null
+    && typeof value === 'object'
+    && typeof (value as { get?: unknown }).get === 'function'
+  ) {
+    return (value as { get(): unknown }).get()
+  }
+  return value
+}
+
 /** 读取勾选列表；未配置返回 undefined。 */
 export function enabledIdsOf(config: unknown): string[] | undefined {
-  const value = (config as { enabledModelIds?: unknown } | undefined)?.enabledModelIds
+  const value = unwrapVolatile((config as { enabledModelIds?: unknown } | undefined)?.enabledModelIds)
   if (!Array.isArray(value)) return undefined
   return value.filter((id): id is string => typeof id === 'string')
 }
@@ -52,12 +80,12 @@ export function effectiveIds(config: unknown): string[] | undefined {
 
 /** 读取工具模拟开关，默认 false。 */
 export function toolEmulationOf(config: unknown): boolean {
-  return (config as { toolEmulation?: unknown } | undefined)?.toolEmulation === true
+  return unwrapVolatile((config as { toolEmulation?: unknown } | undefined)?.toolEmulation) === true
 }
 
 /** 读取 baseUrl 覆盖，未设置返回 undefined。 */
 export function baseUrlOf(config: unknown): string | undefined {
-  const value = (config as { baseUrl?: unknown } | undefined)?.baseUrl
+  const value = unwrapVolatile((config as { baseUrl?: unknown } | undefined)?.baseUrl)
   return typeof value === 'string' && value.trim() !== '' ? value.trim().replace(/\/+$/, '') : undefined
 }
 
@@ -87,3 +115,20 @@ export const Config = z.object({
   baseUrl: asVolatile(z.string()).default('')
     .description('上游地址覆盖，留空用 https://nocode.cn'),
 })
+
+/** DSH 0.3：Loader 传给 `apply` 的配置（volatile 字段是引用对象）。 */
+export type MiaoshouLoaderSettings = ReturnType<typeof Config>
+
+/**
+ * 把 Loader 配置读成普通快照。
+ *
+ * DSH 0.3 的 volatile 字段通过 `.get()` 读取；同时兼容直接传入普通对象的旧调用方
+ * （测试与旧宿主线路）。默认值与 schema 一致。
+ */
+export function loaderSettings(config: MiaoshouLoaderConfig | undefined): MiaoshouSettings {
+  return {
+    enabledModelIds: enabledIdsOf(config) ?? [],
+    toolEmulation: toolEmulationOf(config),
+    baseUrl: baseUrlOf(config) ?? '',
+  }
+}

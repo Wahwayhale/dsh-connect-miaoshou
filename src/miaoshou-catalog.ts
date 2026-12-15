@@ -265,9 +265,12 @@ function paramOf(
   id: string,
 ): { values?: Array<{ value?: unknown }>; defaultValue?: unknown } | undefined {
   const params = Array.isArray(raw.parameterDefinitions) ? raw.parameterDefinitions : []
-  return params.find(param => (param as { id?: unknown }).id === id) as
-    | { values?: Array<{ value?: unknown }>; defaultValue?: unknown }
-    | undefined
+  const param = params.find(entry => entry?.id === id)
+  if (!param) return undefined
+  return {
+    values: Array.isArray(param.values) ? param.values.filter((entry: unknown) => entry !== null && typeof entry === 'object') : [],
+    defaultValue: param.defaultValue,
+  }
 }
 
 /**
@@ -287,20 +290,23 @@ export function catalogFromMaasModels(payload: unknown, base: readonly MiaoshouM
   const byId = new Map(base.map(model => [model.id, model]))
   const byName = new Map(base.map(model => [model.name, model]))
   const out: MiaoshouModelInfo[] = []
+  const seen = new Set<string>()
   for (const rawModel of list) {
+    if (!rawModel || typeof rawModel !== 'object') continue
     const raw = rawModel as RawMaasModel
-    const displayName = typeof raw.description === 'string' && raw.description !== ''
-      ? raw.description
-      : typeof raw.modelTypeName === 'string' ? raw.modelTypeName : ''
+    const modelTypeName = typeof raw.modelTypeName === 'string' ? raw.modelTypeName.trim() : ''
+    const displayName = (typeof raw.description === 'string' && raw.description.trim()) || modelTypeName
     if (displayName === '') continue
     // App 里 `modelTypeName` 有时已经是调用名（`glm-5.3-flashx`），
     // 展示名则在 `description`（`GLM-5.3-FlashX`）。两条都试一遍。
-    const modelTypeName = typeof raw.modelTypeName === 'string' ? raw.modelTypeName : ''
     const known = byName.get(displayName)
       ?? byName.get(modelTypeName)
       ?? byId.get(modelTypeName)
       ?? byId.get(canonicalModelId(displayName, undefined))
     const vendor = known?.vendor ?? vendorOfDisplayName(displayName)
+    const id = known?.id ?? (modelTypeName || canonicalModelId(displayName, vendor))
+    if (seen.has(id)) continue
+    seen.add(id)
     const extended = (raw.extendedInfo ?? {}) as { rateMultiplier?: unknown; marketingCopy?: unknown }
     const rateRaw = extended.rateMultiplier
     const rate = typeof rateRaw === 'string' && rateRaw !== ''
@@ -329,7 +335,7 @@ export function catalogFromMaasModels(payload: unknown, base: readonly MiaoshouM
       ? effortParam.defaultValue
       : (efforts.length === 0 ? null : (efforts[0] as string))
     out.push({
-      id: known?.id ?? modelTypeName ?? canonicalModelId(displayName, vendor),
+      id,
       name: known?.name ?? displayName,
       vendor,
       vendorLabel: known?.vendorLabel ?? `${vendor} 官方`,

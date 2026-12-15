@@ -4,7 +4,7 @@
  * 装配方式沿用 `dsh-llm-pi-ai` 的公开扩展点（与 `dsh-connect-workbuddy` /
  * `dsh-connect-doubao` 一致）：
  *
- *   createProvider(...)  ->  一个 pi-ai Provider，它的所有 model 都指向
+ *   Provider            ->  一个动态 pi-ai Provider，它的所有 model 都指向
  *                           loopback shim 的 OpenAI 形状接口
  *   PiAiAdapter          ->  用解析好的 provider profile 构造的 Harness 适配器
  *
@@ -13,8 +13,7 @@
  *
  * @module dsh-connect-miaoshou/adapter
  */
-import { createProvider } from '@earendil-works/pi-ai'
-import type { Api, AuthContext, CredentialStore, Model, Provider, ProviderStreams } from '@earendil-works/pi-ai'
+import type { Api, AuthContext, CredentialStore, Model, Provider } from '@earendil-works/pi-ai'
 import { openAICompletionsApi } from '@earendil-works/pi-ai/api/openai-completions.lazy'
 import { resolveRetryPolicy } from '@deepseek-ai/dsh-llm'
 import { PiAiAdapter } from '@deepseek-ai/dsh-llm-pi-ai'
@@ -59,11 +58,20 @@ const INERT_AUTH: { credentials: CredentialStore; authContext: AuthContext } = {
 /** 订阅制额度下无法知道每 token 的价格，报零。 */
 const NO_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } as const
 
-/** 图片请求预算：这条路线是纯文本，上限全部惰性。 */
+/**
+ * DSH 0.3 的 `ResolvedPiAiProviderProfile` 要求图片预算字段全部是正整数。
+ *
+ * 这条路线仍是纯文本（`toPiModel` 只声明 `input: ['text']`，shim 把图片降级成
+ * 占位文本），这里的值只是满足 profile 形状与宿主校验，不会启用图片输入。
+ * 数值与参考实现 dsh-connect-doubao 0.8.6 一致。
+ */
 const REQUEST_IMAGE_BUDGETS = {
-  maxRequestImageBytes: 0,
-  requestImagePixelBudget: 0,
-  requestImageMaxBytes: 0,
+  maxRequestImageBytes: 20_971_520,
+  maxRequestImages: 50,
+  imageOffloadCountQuantum: 10,
+  requestImageBudgetCount: 20,
+  requestImagePixelBudget: 4_194_304,
+  maxImageBytes: 1_048_576,
 } as const
 
 /**
@@ -140,8 +148,7 @@ export interface MiaoshouAdapter {
    * 这是设置卡勾选框的**唯一**作用：决定 DSH 的模型选择器里存在哪些条目。
    * 真正用哪一个由会话决定，按请求以 `model` 字段下发。
    *
-   * `undefined` 表示「从未配置」，服务整个目录；`[]` 表示一个都不服务，
-   * 这是合法的用户选择。
+   * `undefined` 和 `[]` 均表示使用完整目录，与设置卡和 Loader 的默认值一致。
    */
   setEnabledModelIds(ids: string[] | undefined): void
   /** 替换模型目录来源（网关发现结果），并重建快照。 */
@@ -198,7 +205,10 @@ export function createMiaoshouAdapter(options: MiaoshouAdapterOptions): Miaoshou
     return enabledModelsOf(enabledIds, catalogSource()).map(info => toPiModel(info, baseUrl, providerId))
   }
 
-  const base = createProvider({
+  // pi-ai 1.9 的 createProvider() 会缓存一份初始目录快照；改为直接实现公开的
+  // Provider 接口，让端口就绪、模型勾选与目录刷新后的 getModels() 始终是实时的。
+  const api = openAICompletionsApi()
+  const provider: Provider = {
     id: providerId,
     name: providerName,
     auth: {
@@ -212,15 +222,12 @@ export function createMiaoshouAdapter(options: MiaoshouAdapterOptions): Miaoshou
         },
       },
     },
-    models: buildModels(),
+    getModels: buildModels,
     // OpenAI-completions 形状本身就是 shim 的契约；shim 把请求的 model
     // 原样转给妙手。
-    api: openAICompletionsApi() as ProviderStreams,
-  })
-
-  // `getModels` 委托给实时读取，这样流式分派仍走已构造的 provider，而目录
-  // 答案可以随时重建。
-  const provider: Provider = { ...base, getModels: () => buildModels() }
+    stream: (model, context, streamOptions) => api.stream(model, context, streamOptions),
+    streamSimple: (model, context, streamOptions) => api.streamSimple(model, context, streamOptions),
+  }
 
   const profile: ResolvedPiAiProviderProfile = {
     provider: providerId,
@@ -232,20 +239,7 @@ export function createMiaoshouAdapter(options: MiaoshouAdapterOptions): Miaoshou
     // shim 其实能服务的模型。
     modelErrors: new Map(),
     ...REQUEST_IMAGE_BUDGETS,
-    // 类型逃逸，故意窄且注明。
-    //
-    // `dsh-llm-pi-ai` 用它自己依赖树里的 pi-ai 类型声明 `piProvider`，而本模块
-    // 直接 import pi-ai。npm 可能装进两份副本（dev pin `^0.85.1`，宿主跑
-    // 0.87.1），TypeScript 于是拒绝把两个 `Provider` 类型关联起来 —— 尽管运行时
-    // 两者是同一个包、宿主也只提供一份。
-    //
-    // 差异被限制在本插件从不使用的 API 面上：它唯一构造的 API 是
-    // `openAICompletionsApi()`。在这个单一边界上透过 `unknown` 转型，丢弃的是一个
-    // 在这条代码路径上不可能出现的差异，而不是掩盖一个真实的差异。
-    //
-    // 这仅是**开发树**的产物。发布产物把 pi-ai 留在外部（见
-    // tsdown.config.ts 的 `neverBundle`），实际加载的是宿主那一份。
-    piProvider: provider as unknown as NonNullable<ResolvedPiAiProviderProfile['piProvider']>,
+    piProvider: provider,
   }
 
   // 替换（而非原地修改）map，强制下一次 profiles 读取重建。

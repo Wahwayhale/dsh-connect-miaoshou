@@ -1,23 +1,29 @@
 # dsh-connect-miaoshou
 
-把本机已登录的**妙手（美团 CatPaw / catpaw-moon）**桌面客户端接入 DeepSeek Harness。
+把**妙手（美团 CatPaw / catpaw-moon）**的文字模型接入 DeepSeek Harness。插件 0.2.0 适用于 DSH `>=0.3.0-rc.1 <0.4.0-0`。
 
 它复用妙手自己的 passport 登录态（默认读 `~/.meituan-catpaw/auth.json`，
 也可以在设置卡里扫码登录一次、完全不依赖客户端），
 走 `nocode.cn` 的 chat → agent-stream → SSE 三段链路，把远端 headless agent
-的逐字输出翻译成 OpenAI 兼容的流式响应；另附一块只读的积分/套餐/模型清单卡片。
+的输出转为 OpenAI 兼容的流式响应。在「设置 → 妙手」可查看积分、套餐和模型目录。
 
 ![设置页的妙手卡片：可用积分、账号状态、12 个模型清单](https://raw.githubusercontent.com/Wahwayhale/dsh-connect-miaoshou/main/docs/assets/dsh-connect-miaoshou-card.png)
 
 ## 它提供什么
 
-- **模型 provider**：`miaoshou`，**12 个模型，与妙手 App 的模型选择器逐条对齐**
+- **模型目录**从妙手 App 的模型选择器同步，提供方为 `miaoshou`。实时目录不可用时显示 12 个内置模型
   （Auto / LongCat-2.5 / LongCat-2.0 / GLM-5.3-FlashX / GLM-5.3-Flash / GLM-5.3 /
   DeepSeek-V4.1-Flash / DeepSeek-V4-Pro / MiniMax-M3.1-Flash / MiniMax-M3 /
-  Kimi-K3.1-Pro / Kimi-K3）。展示名与 App 一致，调用名按厂商口径转换，12 条全部实测可调通。
+  Kimi-K3.1-Pro / Kimi-K3）。实际可用范围取决于账号和服务端。
 - **设置页「妙手」卡片**：可用积分、套餐到期与下次发放倒计时、账号状态、
   模型勾选（决定哪些模型出现在 DSH 的模型选择器里）、上游地址覆盖。
 - **诊断**：目录条数与来源、当前上游地址、凭据读取状态。
+
+### 选择模型
+
+在「设置 → 妙手 → 模型」点「刷新」可立即请求最新目录。勾选后点「保存」，DSH 会更新模型选择器。「全不选」用于重新挑选，至少勾选一个模型才能保存。点「放弃更改」可恢复当前设置。
+
+「全选」并保存会自动包含今后新增的模型。旧版已保存的固定名单保持不变，可以再次点「全选」并保存来切换。插件只支持文字输入，内置目录可离线查看，对话仍需联网。
 
 ## 已知限制
 
@@ -126,6 +132,8 @@ DSH 的思考档位会翻译成妙手 agent-stream body 顶层的
 ```bash
 npm run build      # tsdown：lib/index.js (ESM) + lib/client.js (CJS)
 npm run typecheck  # tsc 两套 tsconfig
+npm test           # 离线回归测试
+npm run check      # 类型检查、测试、构建
 ```
 
 `lib/client.js` **必须是 CJS**：宿主不给插件 client 入口加 `type="module"`，

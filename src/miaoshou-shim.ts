@@ -30,7 +30,7 @@ import {
   type MiaoshouReasoning,
   type MiaoshouTurnMessage,
 } from './miaoshou-upstream.ts'
-import { MIAOSHOU_DEFAULT_MODEL_ID, MIAOSHOU_MODELS, findMiaoshouModel } from './miaoshou-catalog.ts'
+import { MIAOSHOU_DEFAULT_MODEL_ID, MIAOSHOU_MODELS, type MiaoshouModelInfo } from './miaoshou-catalog.ts'
 
 /** 允许的 loopback 主机名。 */
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]'])
@@ -141,24 +141,27 @@ interface InboundChatRequest {
  * 上游对 `effort` 有 enum 校验（非法值会让整轮一帧不出），所以这里再按模型
  * 真实能力过滤一次：目录里没有的能力一律不发送，避免选择器与上游漂移。
  */
-function reasoningOf(parsed: InboundChatRequest): MiaoshouReasoning | undefined {
+export function reasoningOf(parsed: InboundChatRequest, models: readonly MiaoshouModelInfo[]): MiaoshouReasoning | undefined {
   const requested = parsed.reasoning_effort
   if (requested === undefined || requested === '') return undefined
-  const model = findMiaoshouModel(parsed.model)
+  const model = models.find(entry => entry.id === (parsed.model ?? MIAOSHOU_DEFAULT_MODEL_ID))
+  if (!model) return undefined
   if (requested === 'none') {
     // 没有 thinking 参数的模型（GLM 系列）无法显式关思考，只能不发参数。
     return model.thinkingOptions ? { thinking: 'false' } : undefined
   }
-  if (requested === 'on') return { thinking: 'true' }
+  if (requested === 'on') return model.thinkingOptions ? { thinking: 'true' } : undefined
   if (!model.efforts.includes(requested)) {
     // 目录没声明这个等级：宁可不发，也不让上游因为 enum 校验整轮失败。
     return model.thinkingOptions ? { thinking: 'true' } : undefined
   }
-  return { thinking: 'true', effort: requested }
+  return model.thinkingOptions ? { thinking: 'true', effort: requested } : { effort: requested }
 }
 
 /** shim 选项。 */
 export interface MiaoshouShimOptions {
+  /** 与 DSH 选择器使用同一个模型目录。 */
+  modelsProvider?: () => readonly MiaoshouModelInfo[]
   /** 每次请求重新解析凭据；默认读 auth.json。 */
   resolveCredentials?: () => MiaoshouCredentialResult
   /** 上游 baseUrl；默认 https://nocode.cn。 */
@@ -281,6 +284,7 @@ function createLifecycle(res: ServerResponse): {
 
 /** 构造 shim。 */
 export function createMiaoshouShim(options: MiaoshouShimOptions = {}): MiaoshouShim {
+  const models = options.modelsProvider ?? (() => MIAOSHOU_MODELS)
   const resolveCredentials = options.resolveCredentials ?? loadMiaoshouCredentials
   const resolveBaseUrl = options.baseUrl ?? ((): string => MIAOSHOU_DEFAULT_BASE_URL)
   const isAgent = options.isAgent ?? ((): boolean => true)
@@ -362,7 +366,7 @@ export function createMiaoshouShim(options: MiaoshouShimOptions = {}): MiaoshouS
     }
 
     try {
-      const reasoning = reasoningOf(parsed)
+      const reasoning = reasoningOf(parsed, models())
       const result = await runMiaoshouTurn(
         { baseUrl: resolveBaseUrl(), token: credentials.token, signal: lifecycle.signal },
         {
@@ -415,7 +419,7 @@ export function createMiaoshouShim(options: MiaoshouShimOptions = {}): MiaoshouS
     credentials: { token: string },
     lifecycle: ReturnType<typeof createLifecycle>,
   ): Promise<void> {
-    const reasoning = reasoningOf(parsed)
+    const reasoning = reasoningOf(parsed, models())
     const result = await runMiaoshouTurn(
       { baseUrl: resolveBaseUrl(), token: credentials.token, signal: lifecycle.signal },
       {
@@ -463,7 +467,7 @@ export function createMiaoshouShim(options: MiaoshouShimOptions = {}): MiaoshouS
       if (req.method === 'GET' && url.startsWith('/v1/models')) {
         writeJson(res, 200, {
           object: 'list',
-          data: MIAOSHOU_MODELS.map(model => ({
+          data: models().map(model => ({
             id: model.id,
             object: 'model',
             owned_by: model.vendor,

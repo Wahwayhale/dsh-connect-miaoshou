@@ -1,12 +1,8 @@
 /**
  * 插件自己的设置文件。
  *
- * 与参考实现 dsh-connect-doubao 同样的理由：这条 host line 上插件的 fiber 停在
- * LOADING，宿主设置服务既不会列出也不会接受本插件的写入
- * （`No configurable plugin entry "..."`）。因此设置落在一个本插件拥有的
- * JSON 文件里，写入是原子替换（先写临时文件再 rename）。
- *
- * 优先级：文件 > Loader 传入的 config。文件是唯一能落地写入的地方。
+ * 保留旧版设置卡写入的 JSON 文件及其逐字段覆盖语义，未保存的字段随 Loader 更新。
+ * 写入采用原子替换（先写临时文件再 rename）。
  *
  * @module dsh-connect-miaoshou/store
  */
@@ -19,7 +15,8 @@ import {
   TOOL_EMULATION_FIELD,
   baseUrlOf,
   enabledIdsOf,
-  toolEmulationOf,
+  loaderSettings,
+  type MiaoshouLoaderConfig,
   type MiaoshouSettings,
 } from './miaoshou-config.ts'
 
@@ -35,8 +32,8 @@ function normalise(raw: unknown): Partial<MiaoshouSettings> {
   if (ids !== undefined) out.enabledModelIds = ids
   const tools = (raw as { toolEmulation?: unknown } | undefined)?.toolEmulation
   if (typeof tools === 'boolean') out.toolEmulation = tools
-  const base = baseUrlOf(raw)
-  if (base !== undefined) out.baseUrl = base
+  // 清空地址是显式恢复默认值，不能在下一次回读时又采用 Loader 的覆盖地址。
+  if (typeof (raw as MiaoshouLoaderConfig | null)?.baseUrl === 'string') out.baseUrl = baseUrlOf(raw) ?? ''
   return out
 }
 
@@ -56,18 +53,8 @@ export function readStoredSettings(path: string = settingsFilePath()): Partial<M
 }
 
 /** 文件设置覆盖 Loader 配置。 */
-export function withStoredSettings(config: unknown, path: string = settingsFilePath()): MiaoshouSettings {
-  const base: MiaoshouSettings = {
-    enabledModelIds: enabledIdsOf(config) ?? [],
-    toolEmulation: toolEmulationOf(config),
-    baseUrl: baseUrlOf(config) ?? '',
-  }
-  const stored = readStoredSettings(path)
-  return {
-    enabledModelIds: stored.enabledModelIds ?? base.enabledModelIds,
-    toolEmulation: stored.toolEmulation ?? base.toolEmulation,
-    baseUrl: stored.baseUrl ?? base.baseUrl,
-  }
+export function withStoredSettings(config: MiaoshouLoaderConfig, path: string = settingsFilePath()): MiaoshouSettings {
+  return { ...loaderSettings(config), ...readStoredSettings(path) }
 }
 
 /** 原子写入单个字段。 */

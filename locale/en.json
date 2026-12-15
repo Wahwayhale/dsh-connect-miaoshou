@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Miaoshou Connect",
+    "description": "Use Miaoshou (Meituan CatPaw) text models in DSH. Open Settings → Miaoshou to check credits, refresh the catalog and select models. The built-in catalog is available offline. Sending messages requires an active account."
+  }
+}
